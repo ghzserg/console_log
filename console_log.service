@@ -1,0 +1,15 @@
+[Unit]
+Description=Console log
+After=network-online.target
+
+[Install]
+WantedBy=multi-user.target
+
+[Service]
+Type=simple
+User=mks
+RemainAfterExit=yes
+WorkingDirectory=/home/mks/restore/console_log/
+ExecStart=/home/mks/restore/console_log/console_log -f --save --socket /home/mks/printer_data/comms/klippy.sock --log /home/mks/printer_data/logs/ --save-json /home/mks/printer_data/config/klipper_data.json
+Restart=always
+RestartSec=10
