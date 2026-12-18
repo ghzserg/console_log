@@ -13,6 +13,8 @@
 #include "cJSON.h"
 
 #define BUFFER_SIZE 10240
+#define ACC_MAX  (512 * 1024) // максимум накопителя потока
+#define ACC_KEEP (32 * 1024)  // больше этого размера накопитель освобождается
 #define RECONNECT_DELAY 10
 
 void save_to_file(cJSON *data, const char *filename);
@@ -129,6 +131,11 @@ int printlog(FILE *stream, const char *format, ...) {
     return result;
 }
 
+#include <errno.h>
+#include <sys/klog.h>
+#ifndef SEEK_DATA
+#define SEEK_DATA 3 // нужен _GNU_SOURCE, значение фиксировано в ядре
+#endif
 #include <sys/sysinfo.h> // Добавьте в начало файла, если ещё нет
 
 void run_debug(FILE *log_file) {
@@ -168,9 +175,20 @@ void run_debug(FILE *log_file) {
         return;
     }
 
+    // Аналог dmesg -c: чтение /dev/kmsg ничего не очищает, поэтому
+    //  1) SEEK_DATA пропускает всё, что было до последнего клира;
+    //  2) после чтения делаем SYSLOG_ACTION_CLEAR (klogctl(5)) - нужен CAP_SYSLOG.
+    // seq запоминаем как запасной вариант на случай, если клир не удался.
+    lseek(kmsg_fd, 0, SEEK_DATA);
+    static unsigned long long last_kmsg_seq = 0;
+    static int kmsg_seq_valid = 0;
+
     printlog(log_file, "=== Kernel Messages ===\n");
     ssize_t n;
-    while ((n = read(kmsg_fd, buf, sizeof(buf) - 1)) > 0) {
+    for (;;) {
+        n = read(kmsg_fd, buf, sizeof(buf) - 1);
+        if (n < 0 && errno == EPIPE) continue; // часть записей перезаписана кольцом, читаем дальше
+        if (n <= 0) break;                     // EAGAIN - записи кончились
         buf[n] = '\0';
 
         // Формат kmsg: <priority>,<seq>,<timestamp_us>,<flags>;<message>
@@ -179,15 +197,20 @@ void run_debug(FILE *log_file) {
         char *c2 = strchr(c1 + 1, ',');
         if (!c2) continue;
 
+        unsigned long long seq = strtoull(c1 + 1, NULL, 10);
+        if (kmsg_seq_valid && seq <= last_kmsg_seq) continue; // уже выводили
+        last_kmsg_seq = seq;
+        kmsg_seq_valid = 1;
+
         long long ts_us = atoll(c2 + 1);
         char *msg = strchr(buf, ';');
         if (!msg) continue;
         msg++;
 
-        // Убираем завершающий \n
-        size_t mlen = strlen(msg);
-        if (mlen > 0 && msg[mlen-1] == '\n') msg[mlen-1] = '\0';
-        if (mlen == 0) continue;
+        // Берём только первую строку (дальше идут служебные " KEY=VALUE")
+        char *nl = strchr(msg, '\n');
+        if (nl) *nl = '\0';
+        if (msg[0] == '\0') continue;
 
         // Конвертация в абсолютное время
         time_t msg_epoch = boot_epoch + (ts_us / 1000000);
@@ -202,6 +225,9 @@ void run_debug(FILE *log_file) {
         fprintf(log_file, "[%s.%03ld] %s\n", time_str, ms, msg);
     }
     close(kmsg_fd);
+    if (klogctl(5 /* SYSLOG_ACTION_CLEAR */, NULL, 0) < 0) {
+        printlog(log_file, "[WARN] klogctl(CLEAR) failed: %s\n", strerror(errno));
+    }
     fflush(log_file);
 }
 
@@ -725,6 +751,8 @@ void save_to_file(cJSON *data, const char *filename) {
 int main(int argc, char *argv[]) {
     struct sockaddr_un addr;
     char buffer[BUFFER_SIZE];
+    char *acc = NULL;          // накопитель потока (сообщения разделены 0x03)
+    size_t acc_len = 0, acc_cap = 0;
     pthread_t writer;
 
     char *socket_path = "/tmp/uds";
@@ -921,28 +949,6 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        ssize_t bytes_read = read(sockfd, buffer, sizeof(buffer) - 1);
-        if (bytes_read < 0) {
-            printlog(log_file, _lang("Ошибка: Не удалось прочитать данные из сокета."));
-            stop = 1;
-            break;
-        }
-        if (bytes_read == 0) {
-            printlog(log_file, _lang("Соединение закрыто сервером."));
-            stop = 1;
-            break;
-        }
-
-        // Поиск символа 0x03 (EOT) в полученном буфере
-        for (ssize_t i = 0; i < bytes_read; i++) {
-            if (buffer[i] == 0x03) {
-                buffer[i] = '\0'; // Заменяем 0x03 на нулевой байт для завершения строки
-                break;
-            }
-        }
-
-        buffer[bytes_read] = '\0'; // Завершаем строку
-
         if (save_flag == 1) {
             const char *subscribe_msg2 = "{\"id\":2,\"method\":\"objects/subscribe\",\"params\":{\"objects\":{\"print_stats\":[\"state\"]}}}\x03";
 
@@ -958,34 +964,63 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        acc_len = 0; // сбрасываем остатки от предыдущего соединения
+
         printlog(log_file, _lang("Подписка выполнена. Ожидаю сообщения..."));
 
         // Цикл чтения сообщений
         while (1) {
-            ssize_t bytes_read = read(sockfd, buffer, sizeof(buffer) - 1);
-            if (bytes_read < 0) {
-                printlog(log_file, _lang("Ошибка: Не удалось прочитать данные из сокета."));
-                stop = 1;
-                break;
-            }
-            if (bytes_read == 0) {
-                printlog(log_file, _lang("Соединение закрыто сервером."));
-                stop = 1;
-                break;
-            }
-
-            // Поиск символа 0x03 (EOT) в полученном буфере
-            for (ssize_t i = 0; i < bytes_read; i++) {
-                if (buffer[i] == 0x03) {
-                    buffer[i] = '\0'; // Заменяем 0x03 на нулевой байт для завершения строки
+            // Читаем, пока в накопителе нет хотя бы одного полного сообщения (до 0x03)
+            char *eot = NULL;
+            int rd_err = 0;
+            while (acc_len == 0 || (eot = memchr(acc, 0x03, acc_len)) == NULL) {
+                ssize_t bytes_read = read(sockfd, buffer, sizeof(buffer));
+                if (bytes_read < 0) {
+                    printlog(log_file, _lang("Ошибка: Не удалось прочитать данные из сокета."));
+                    rd_err = 1;
                     break;
                 }
+                if (bytes_read == 0) {
+                    printlog(log_file, _lang("Соединение закрыто сервером."));
+                    rd_err = 1;
+                    break;
+                }
+                if (acc_len + bytes_read >= ACC_MAX) {
+                    // Нет разделителя слишком долго - мусор, сбрасываем накопитель
+                    printlog(log_file, "Receive buffer overflow, dropping %zu bytes", acc_len);
+                    acc_len = 0;
+                }
+                if (acc_len + bytes_read + 1 > acc_cap) {
+                    size_t new_cap = acc_len + bytes_read + 1 + 4096;
+                    char *tmp = realloc(acc, new_cap);
+                    if (!tmp) {
+                        printlog(log_file, "Out of memory");
+                        rd_err = 1;
+                        break;
+                    }
+                    acc = tmp;
+                    acc_cap = new_cap;
+                }
+                memcpy(acc + acc_len, buffer, bytes_read);
+                acc_len += bytes_read;
+            }
+            if (rd_err) {
+                stop = 1;
+                break;
             }
 
-            buffer[bytes_read] = '\0'; // Завершаем строку
-            //printf("%s\n",buffer);
-
-            cJSON *root = cJSON_Parse(buffer);
+            // Отрезаем одно сообщение, остаток оставляем в накопителе
+            *eot = '\0';
+            size_t consumed = (size_t)(eot - acc) + 1;
+            cJSON *root = cJSON_Parse(acc);
+            memmove(acc, acc + consumed, acc_len - consumed);
+            acc_len -= consumed;
+            if (acc_len == 0 && acc_cap > ACC_KEEP) {
+                // После редкого большого сообщения возвращаем память системе
+                free(acc);
+                acc = NULL;
+                acc_cap = 0;
+            }
             if (!root) {
                 continue;
             }
