@@ -26,6 +26,7 @@ int stop = 1;
 int use_mesh = 0;
 int en = 1;
 cJSON *request=NULL;
+static cJSON *print_snapshot = NULL;
 
 #include <stdio.h>
 #include <stdarg.h>
@@ -307,6 +308,14 @@ void create_json_request() {
     cJSON_AddItemToArray(gcode_move_array, cJSON_CreateString("speed_factor"));
     cJSON_AddItemToObject(objects, "gcode_move", gcode_move_array);
 
+    cJSON *toolhead_array = cJSON_CreateArray();
+    cJSON_AddItemToArray(toolhead_array, cJSON_CreateString("position"));
+    cJSON_AddItemToObject(objects, "toolhead", toolhead_array);
+
+    cJSON *color_array = cJSON_CreateArray();
+    cJSON_AddItemToArray(color_array, cJSON_CreateString("active_tool_id"));
+    cJSON_AddItemToObject(objects, "zmod_color", color_array);
+
     cJSON *heater_bed_array = cJSON_CreateArray();
     cJSON_AddItemToArray(heater_bed_array, cJSON_CreateString("target"));
     cJSON_AddItemToObject(objects, "heater_bed", heater_bed_array);
@@ -391,6 +400,18 @@ void create_result(cJSON *status, FILE *log_file, const char *filename) {
 
     cJSON *result = cJSON_CreateObject();
     if (!result) return;
+
+    cJSON *tool = cJSON_GetObjectItem(cJSON_GetObjectItem(status, "zmod_color"), "active_tool_id");
+    cJSON *z = cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetObjectItem(status, "toolhead"), "position"), 2);
+    if (cJSON_IsNumber(z))
+        cJSON_AddNumberToObject(result, "pause_z", z->valuedouble);
+    if (cJSON_IsNumber(tool) && tool->valueint >= 0 && tool->valueint < 4)
+        cJSON_AddNumberToObject(result, "print_extruder", tool->valueint);
+    else {
+        cJSON *previous = cJSON_GetObjectItem(print_snapshot, "print_extruder");
+        if (cJSON_IsNumber(previous))
+            cJSON_AddNumberToObject(result, "print_extruder", previous->valueint);
+    }
 
     // exclude_object -> excluded_objects
     cJSON *excluded_objects = cJSON_GetObjectItemCaseSensitive(exclude_object, "excluded_objects");
@@ -633,7 +654,8 @@ void create_result(cJSON *status, FILE *log_file, const char *filename) {
     }
 
     save_to_file(result, filename);
-    cJSON_Delete(result);
+    cJSON_Delete(print_snapshot);
+    print_snapshot = result;
 }
 
 
@@ -664,6 +686,8 @@ void check_state(char *str, FILE *log_file, char* json_file, char* mesh_file) {
     // Проверка статуса "standby" (7 символов)
     if (strlen(str) == 7 && strncmp(str, "standby", 7) == 0) {
         printlog(log_file, _lang("Принтер в ожидании"));
+        cJSON_Delete(print_snapshot);
+        print_snapshot = NULL;
         stop = 1;
         use_mesh = 0;
         return;
@@ -678,13 +702,15 @@ void check_state(char *str, FILE *log_file, char* json_file, char* mesh_file) {
     // Проверка статуса "paused" (6 символов)
     if (strlen(str) == 6 && strncmp(str, "paused", 6) == 0) {
         printlog(log_file, _lang("Принтер на паузе"));
-        stop = 1;
+        stop = 0;
         use_mesh = 1;
         return;
     }
     // Проверка статуса "complete" (8 символов)
     if (strlen(str) == 8 && strncmp(str, "complete", 8) == 0) {
         printlog(log_file, _lang("Печать завершена"));
+        cJSON_Delete(print_snapshot);
+        print_snapshot = NULL;
         stop = 1;
         use_mesh = 0;
         unlink(json_file);
@@ -694,6 +720,8 @@ void check_state(char *str, FILE *log_file, char* json_file, char* mesh_file) {
     // Проверка статуса "cancelled" (9 символов)
     if (strlen(str) == 9 && strncmp(str, "cancelled", 9) == 0) {
         printlog(log_file, _lang("Печать отменена"));
+        cJSON_Delete(print_snapshot);
+        print_snapshot = NULL;
         stop = 1;
         use_mesh = 0;
         unlink(json_file);
@@ -1168,6 +1196,14 @@ int main(int argc, char *argv[]) {
                                 cJSON *virtual_sdcard = cJSON_GetObjectItemCaseSensitive(status, "virtual_sdcard");
                                 if (cJSON_IsObject(virtual_sdcard) && strlen(state->valuestring) == 8 && strncmp(state->valuestring, "printing", 8) == 0 && stop == 0) {
                                     create_result(status, log_file, json_file);
+                                } else if (cJSON_IsObject(virtual_sdcard) && strcmp(state->valuestring, "paused") == 0 && stop == 0) {
+                                    // На паузе обновляем только кинематическую высоту.
+                                    cJSON *z = cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetObjectItem(status, "toolhead"), "position"), 2);
+                                    if (print_snapshot && cJSON_IsNumber(z)) {
+                                        cJSON_DeleteItemFromObject(print_snapshot, "pause_z");
+                                        cJSON_AddNumberToObject(print_snapshot, "pause_z", z->valuedouble);
+                                        save_to_file(print_snapshot, json_file);
+                                    }
                                 } else {
                                     check_state(state->valuestring, log_file, json_file, mesh_file);
                                 }
