@@ -402,9 +402,9 @@ void create_result(cJSON *status, FILE *log_file, const char *filename) {
     if (!result) return;
 
     cJSON *tool = cJSON_GetObjectItem(cJSON_GetObjectItem(status, "zmod_color"), "active_tool_id");
-    cJSON *z = cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetObjectItem(status, "toolhead"), "position"), 2);
-    if (cJSON_IsNumber(z))
-        cJSON_AddNumberToObject(result, "pause_z", z->valuedouble);
+    cJSON *pause_z = cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetObjectItem(status, "toolhead"), "position"), 2);
+    if (cJSON_IsNumber(pause_z))
+        cJSON_AddNumberToObject(result, "pause_z", pause_z->valuedouble);
     if (cJSON_IsNumber(tool) && tool->valueint >= 0 && tool->valueint < 4)
         cJSON_AddNumberToObject(result, "print_extruder", tool->valueint);
     else {
