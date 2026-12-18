@@ -317,9 +317,29 @@ void create_json_request() {
     cJSON_AddItemToArray(extruder_array, cJSON_CreateString("target"));
     cJSON_AddItemToObject(objects, "extruder", extruder_array);
 
+    cJSON *extruder1_array = cJSON_CreateArray();
+    cJSON_AddItemToArray(extruder1_array, cJSON_CreateString("target"));
+    cJSON_AddItemToObject(objects, "extruder1", extruder1_array);
+
+    cJSON *extruder2_array = cJSON_CreateArray();
+    cJSON_AddItemToArray(extruder2_array, cJSON_CreateString("target"));
+    cJSON_AddItemToObject(objects, "extruder2", extruder2_array);
+
+    cJSON *extruder3_array = cJSON_CreateArray();
+    cJSON_AddItemToArray(extruder3_array, cJSON_CreateString("target"));
+    cJSON_AddItemToObject(objects, "extruder3", extruder3_array);
+
     cJSON *fan_array = cJSON_CreateArray();
     cJSON_AddItemToArray(fan_array, cJSON_CreateString("speed"));
     cJSON_AddItemToObject(objects, "fan_generic fanM106", fan_array);
+
+    cJSON *chamber_fan_array = cJSON_CreateArray();
+    cJSON_AddItemToArray(chamber_fan_array, cJSON_CreateString("speed"));
+    cJSON_AddItemToObject(objects, "fan_generic chamber_fan", chamber_fan_array);
+
+    cJSON *chamber_cool_fan_array = cJSON_CreateArray();
+    cJSON_AddItemToArray(chamber_cool_fan_array, cJSON_CreateString("speed"));
+    cJSON_AddItemToObject(objects, "fan_generic chamber_cool_fan", chamber_cool_fan_array);
 
     cJSON_AddNullToObject(objects, "firmware_retraction");
 
@@ -342,15 +362,29 @@ void create_json_request() {
 // Функция для создания result объекта
 void create_result(cJSON *status, FILE *log_file, const char *filename) {
     cJSON *gcode_move = cJSON_GetObjectItemCaseSensitive(status, "gcode_move");
+
     cJSON *extruder = cJSON_GetObjectItemCaseSensitive(status, "extruder");
+    cJSON *extruder1 = cJSON_GetObjectItemCaseSensitive(status, "extruder1");
+    cJSON *extruder2 = cJSON_GetObjectItemCaseSensitive(status, "extruder2");
+    cJSON *extruder3 = cJSON_GetObjectItemCaseSensitive(status, "extruder3");
+
     cJSON *firmware_retraction = cJSON_GetObjectItemCaseSensitive(status, "firmware_retraction");
     cJSON *virtual_sdcard = cJSON_GetObjectItemCaseSensitive(status, "virtual_sdcard");
     cJSON *heater_bed = cJSON_GetObjectItemCaseSensitive(status, "heater_bed");
+
     cJSON *fan = cJSON_GetObjectItemCaseSensitive(status, "fan_generic fanM106");
+    cJSON *chamber_fan = cJSON_GetObjectItemCaseSensitive(status, "fan_generic chamber_fan");
+    cJSON *chamber_cool_fan = cJSON_GetObjectItemCaseSensitive(status, "fan_generic chamber_cool_fan");
+
     cJSON *bed_mesh = cJSON_GetObjectItemCaseSensitive(status, "bed_mesh");
     cJSON *exclude_object = cJSON_GetObjectItemCaseSensitive(status, "exclude_object");
 
-    if (!gcode_move || !extruder || !firmware_retraction || !virtual_sdcard || !heater_bed || !fan || !bed_mesh || !exclude_object) {
+    if (!gcode_move ||
+        !extruder || !extruder1 || !extruder2 || !extruder3 ||
+        !firmware_retraction || !virtual_sdcard || !heater_bed ||
+        !fan || !chamber_fan || !chamber_cool_fan ||
+        !bed_mesh || !exclude_object
+       ) {
         printlog(log_file, _lang("Отсутствует объект верхнего уровня"));
         return;
     }
@@ -508,13 +542,26 @@ void create_result(cJSON *status, FILE *log_file, const char *filename) {
     // Проверка целей нагревателей
     cJSON *bed_target = cJSON_GetObjectItemCaseSensitive(heater_bed, "target");
     cJSON *extruder_target = cJSON_GetObjectItemCaseSensitive(extruder, "target");
-    if (!bed_target || !cJSON_IsNumber(bed_target) || !extruder_target || !cJSON_IsNumber(extruder_target)) {
+    cJSON *extruder1_target = cJSON_GetObjectItemCaseSensitive(extruder1, "target");
+    cJSON *extruder2_target = cJSON_GetObjectItemCaseSensitive(extruder2, "target");
+    cJSON *extruder3_target = cJSON_GetObjectItemCaseSensitive(extruder3, "target");
+
+    if (!bed_target || !cJSON_IsNumber(bed_target) ||
+        !extruder_target || !cJSON_IsNumber(extruder_target) ||
+        !extruder1_target || !cJSON_IsNumber(extruder1_target) ||
+        !extruder2_target || !cJSON_IsNumber(extruder2_target) ||
+        !extruder3_target || !cJSON_IsNumber(extruder3_target)
+       ) {
         cJSON_Delete(result);
         printlog(log_file, _lang("Отсутствуют или неверные '%s'"), "target");
         return;
     }
     if (!cJSON_AddNumberToObject(result, "bed_target", bed_target->valuedouble) ||
-        !cJSON_AddNumberToObject(result, "extruder_target", extruder_target->valuedouble)) {
+        !cJSON_AddNumberToObject(result, "extruder_target", extruder_target->valuedouble) ||
+        !cJSON_AddNumberToObject(result, "extruder1_target", extruder1_target->valuedouble) ||
+        !cJSON_AddNumberToObject(result, "extruder2_target", extruder2_target->valuedouble) ||
+        !cJSON_AddNumberToObject(result, "extruder3_target", extruder3_target->valuedouble)
+       ) {
         cJSON_Delete(result);
         printlog(log_file, _lang("Ошибка добавления '%s'"), "target");
         return;
@@ -530,6 +577,30 @@ void create_result(cJSON *status, FILE *log_file, const char *filename) {
     if (!cJSON_AddNumberToObject(result, "fan_speed", fan_speed->valuedouble)) {
         cJSON_Delete(result);
         printlog(log_file, _lang("Ошибка добавления '%s'"), "fan_speed");
+        return;
+    }
+
+    cJSON *chamber_fan_speed = cJSON_GetObjectItemCaseSensitive(chamber_fan, "speed");
+    if (!chamber_fan_speed || !cJSON_IsNumber(chamber_fan_speed)) {
+        cJSON_Delete(result);
+        printlog(log_file, _lang("Отсутствует или неверная скорость вентилятора"));
+        return;
+    }
+    if (!cJSON_AddNumberToObject(result, "chamber_fan_speed", chamber_fan_speed->valuedouble)) {
+        cJSON_Delete(result);
+        printlog(log_file, _lang("Ошибка добавления '%s'"), "chamber_fan_speed");
+        return;
+    }
+
+    cJSON *chamber_cool_fan_speed = cJSON_GetObjectItemCaseSensitive(chamber_cool_fan, "speed");
+    if (!chamber_cool_fan_speed || !cJSON_IsNumber(chamber_cool_fan_speed)) {
+        cJSON_Delete(result);
+        printlog(log_file, _lang("Отсутствует или неверная скорость вентилятора"));
+        return;
+    }
+    if (!cJSON_AddNumberToObject(result, "chamber_cool_fan_speed", chamber_cool_fan_speed->valuedouble)) {
+        cJSON_Delete(result);
+        printlog(log_file, _lang("Ошибка добавления '%s'"), "chamber_cool_fan_speed");
         return;
     }
 
